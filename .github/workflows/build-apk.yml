@@ -1,0 +1,174 @@
+# Weft Android APK Builder
+# -------------------------------------------------
+# Kullanım:
+# 1. Bu dosyayı kendi GitHub reponuza koyun:
+#      .github/workflows/build-apk.yml
+# 2. Weft kaynağını reponun köküne koyun (veya aşağıdaki "Zip'ten kur" adımını kullanın)
+# 3. Actions sekmesinden "Build Android APK" workflow'unu çalıştırın
+# 4. Bitince Artifacts altından weft-android.apk indirin
+#
+# Sadece zip ile kullanmak için:
+# - workflow_dispatch input'una zip URL'i verin
+# - veya repo'ya Weft-master.zip koyup "Use zip from repo" seçeneğini açın
+
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "Weft kaynak zip URL (boş bırakırsan repo kökü kullanılır)"
+        required: false
+        type: string
+        default: ""
+      use_repo_zip:
+        description: "Repo içindeki Weft-master.zip veya weft.zip dosyasını kullan"
+        required: false
+        type: boolean
+        default: false
+      rust_toolchain:
+        description: "Rust toolchain (nightly önerilir)"
+        required: false
+        type: string
+        default: "nightly"
+      validation:
+        description: "Vulkan validation layer ekle (debug APK)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      # -------------------------------------------------
+      # 1. Kaynağı hazırla
+      # -------------------------------------------------
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Download / extract source zip
+        if: ${{ inputs.zip_url != '' || inputs.use_repo_zip }}
+        run: |
+          set -e
+          mkdir -p /tmp/src
+          if [ -n "${{ inputs.zip_url }}" ]; then
+            echo "Downloading zip from URL..."
+            curl -L --fail -o /tmp/source.zip "${{ inputs.zip_url }}"
+          elif [ -f Weft-master.zip ]; then
+            cp Weft-master.zip /tmp/source.zip
+          elif [ -f weft.zip ]; then
+            cp weft.zip /tmp/source.zip
+          else
+            echo "ERROR: use_repo_zip=true ama Weft-master.zip veya weft.zip bulunamadı"
+            exit 1
+          fi
+          unzip -q /tmp/source.zip -d /tmp/src
+          # Zip'in kökünde Weft-master/ veya direkt dosyalar olabilir
+          if [ -d /tmp/src/Weft-master ]; then
+            SRC=/tmp/src/Weft-master
+          else
+            SRC=/tmp/src
+          fi
+          # Çalışma dizinini Weft kökü yap
+          rsync -a --delete "$SRC/" ./
+          echo "Source ready at $(pwd)"
+          ls -la
+
+      - name: Verify Weft structure
+        run: |
+          test -f Cargo.toml || { echo "Cargo.toml yok – yanlış kaynak"; exit 1; }
+          test -f .github/android/build.py || { echo "build.py yok – Weft Android paketi eksik"; exit 1; }
+          test -d crates/android || { echo "crates/android yok"; exit 1; }
+          echo "Weft source OK"
+
+      # -------------------------------------------------
+      # 2. Rust kurulumu
+      # -------------------------------------------------
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+          targets: aarch64-linux-android
+          components: rustfmt
+
+      - name: Show Rust version
+        run: rustc --version && cargo --version
+
+      # -------------------------------------------------
+      # 3. Android SDK + NDK
+      # -------------------------------------------------
+      - name: Setup Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'tools platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264'
+          accept-android-sdk-licenses: true
+
+      - name: Set Android environment
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          # setup-android NDK'yı ANDROID_HOME/ndk altına koyar
+          NDK_PATH=$(ls -d $ANDROID_HOME/ndk/* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_PATH" ]; then
+            echo "NDK bulunamadı!"
+            ls -la $ANDROID_HOME || true
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> $GITHUB_ENV
+          echo "ANDROID_NDK_LATEST_HOME=$NDK_PATH" >> $GITHUB_ENV
+          echo "NDK: $NDK_PATH"
+          # clang var mı kontrol
+          ls "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+
+      # -------------------------------------------------
+      # 4. Cache (hız için)
+      # -------------------------------------------------
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            \~/.cargo/registry
+            \~/.cargo/git
+            target
+          key: \( {{ runner.os }}-cargo-android- \){{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-
+
+      # -------------------------------------------------
+      # 5. APK üret
+      # -------------------------------------------------
+      - name: Build APK
+        env:
+          # Debug keystore otomatik oluşturulur (build.py içinde)
+          WEFT_KEYSTORE: ""
+        run: |
+          set -e
+          mkdir -p dist
+          EXTRA=""
+          if [ "${{ inputs.validation }}" = "true" ]; then
+            EXTRA="--validation"
+          fi
+          python3 .github/android/build.py dist/weft-android.apk $EXTRA
+          ls -lh dist/weft-android.apk
+
+      # -------------------------------------------------
+      # 6. Artifact olarak yükle
+      # -------------------------------------------------
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: weft-android-apk
+          path: dist/weft-android.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          echo "### APK hazır" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Dosya: \`weft-android.apk\`
